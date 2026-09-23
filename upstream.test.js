@@ -2,6 +2,56 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { createAnalysisLimiter, createFfmpegArgs, describeRequestError, extractAudioUrl, fetchAudioResponse, getAnalysisWindow, parseEbur128Summary, pipeResponseToStdin } from './server.js'
+import * as server from './server.js'
+
+test('samples separate parts of a long song and uses median loudness with the highest true peak', async () => {
+    const starts = []
+    const summaries = new Map([
+        [20, { lufs: -25, peak: 0.2, duration: 180 }],
+        [60, { lufs: -15, peak: 0.6 }],
+        [120, { lufs: -14, peak: 0.8 }],
+    ])
+    const loudness = await server.analyzeSamples(async (window) => {
+        starts.push(window.start)
+        assert.equal(window.duration, 5)
+        return summaries.get(window.start)
+    })
+
+    assert.deepEqual(starts, [20, 60, 120])
+    assert.deepEqual(loudness, { gain: 1, peak: 0.8976 })
+})
+
+test('distributes later samples across a shorter song instead of seeking past its end', async () => {
+    const starts = []
+    const loudness = await server.analyzeSamples(async (window) => {
+        starts.push(window.start)
+        return { lufs: -16, peak: 0.5, duration: 50 }
+    })
+
+    assert.deepEqual(starts, [20, 9, 36])
+    assert.deepEqual(loudness, { gain: 2, peak: 0.6295 })
+})
+
+test('falls back to a full short song when the first sample starts beyond its end', async () => {
+    const windows = []
+    const loudness = await server.analyzeSamples(async (window) => {
+        windows.push(window)
+        return window.start === 20 ? { duration: 12 } : { lufs: -14, peak: 0.5 }
+    })
+
+    assert.deepEqual(windows, [{ start: 20, duration: 5 }, { start: 0, duration: 12 }])
+    assert.deepEqual(loudness, { gain: 0, peak: 0.5 })
+})
+
+test('ignores silent windows rather than applying an extreme gain', async () => {
+    const loudness = await server.analyzeSamples(async ({ start }) => ({
+        lufs: start === 20 ? -70 : -14,
+        peak: start === 20 ? undefined : 0.5,
+        duration: 180,
+    }))
+
+    assert.deepEqual(loudness, { gain: 0, peak: 0.5 })
+})
 
 test('rejects work when the analysis queue is full', async () => {
     const limiter = createAnalysisLimiter({ concurrency: 1, queueLimit: 0 })
@@ -22,19 +72,24 @@ test('cancels a request that times out while waiting for a worker', async () => 
     nextRelease()
 })
 
-test('limits URL analysis to seconds 30 through 40', () => {
+test('limits a requested FFmpeg window to its configured length', () => {
     assert.deepEqual(createFfmpegArgs({ source: 'https://cdn.example/audio.mp3' }), [
-        '-hide_banner', '-loglevel', 'info', '-threads', '1', '-rw_timeout', '8000000', '-timeout', '8000000', '-ss', '30', '-t', '10', '-i', 'https://cdn.example/audio.mp3',
+        '-hide_banner', '-loglevel', 'info', '-threads', '1', '-rw_timeout', '8000000', '-timeout', '8000000', '-ss', '30', '-t', '5', '-i', 'https://cdn.example/audio.mp3',
         '-vn', '-af', 'ebur128=framelog=quiet:peak=true', '-f', 'null', '-',
     ])
 })
 
-test('uses seconds 30 through 40 for a long track', () => {
-    assert.deepEqual(getAnalysisWindow(180), { start: 30, duration: 10 })
+test('uses the configured window for a long track', () => {
+    assert.deepEqual(getAnalysisWindow(180), { start: 30, duration: 5 })
 })
 
 test('starts at zero when the track is shorter than the analysis window', () => {
-    assert.deepEqual(getAnalysisWindow(7), { start: 0, duration: 7 })
+    assert.deepEqual(getAnalysisWindow(3), { start: 0, duration: 3 })
+})
+
+test('reads a finite media duration from FFmpeg input metadata', () => {
+    assert.equal(server.parseFfmpegDuration('Duration: 00:02:13.57, start: 0.000000'), 133.57)
+    assert.equal(server.parseFfmpegDuration('Duration: N/A, start: 0.000000'), undefined)
 })
 
 test('parses integrated LUFS and true peak from ebur128 output', () => {

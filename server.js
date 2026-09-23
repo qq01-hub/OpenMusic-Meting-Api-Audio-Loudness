@@ -7,10 +7,10 @@ const MAX_DOWNLOAD_BYTES = Number(process.env.MAX_DOWNLOAD_BYTES || 64 * 1024 * 
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 30_000)
 const FFMPEG_BIN = process.env.FFMPEG_BIN || 'ffmpeg'
 const TARGET_LUFS = Number(process.env.TARGET_LUFS || -14)
-const ANALYSIS_DURATION_SECONDS = Number(process.env.ANALYSIS_DURATION_SECONDS || 10)
-const ANALYSIS_CONCURRENCY = Math.max(1, Number(process.env.ANALYSIS_CONCURRENCY || 2))
-const ANALYSIS_QUEUE_LIMIT = Math.max(0, Number(process.env.ANALYSIS_QUEUE_LIMIT || 16))
-const ANALYSIS_QUEUE_TIMEOUT_MS = Number(process.env.ANALYSIS_QUEUE_TIMEOUT_MS || 2_000)
+const ANALYSIS_DURATION_SECONDS = Number(process.env.ANALYSIS_DURATION_SECONDS || 5)
+const ANALYSIS_CONCURRENCY = Math.max(1, Number(process.env.ANALYSIS_CONCURRENCY || 10))
+const ANALYSIS_QUEUE_LIMIT = Math.max(0, Number(process.env.ANALYSIS_QUEUE_LIMIT || 32))
+const ANALYSIS_QUEUE_TIMEOUT_MS = Number(process.env.ANALYSIS_QUEUE_TIMEOUT_MS || 15_000)
 const CACHE_OPERATION_TIMEOUT_MS = Number(process.env.CACHE_OPERATION_TIMEOUT_MS || 500)
 
 export const attachSocketErrorHandler = (server, onUnexpectedError = console.error) => {
@@ -116,6 +116,52 @@ export const parseEbur128Summary = (stderr) => {
     }
 }
 
+export const parseFfmpegDuration = (stderr) => {
+    const match = String(stderr).match(/\bDuration:\s*(\d+):([0-5]\d):([0-5]\d(?:\.\d+)?)/)
+    return match ? Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]) : undefined
+}
+
+const loudnessFromSummaries = (summaries) => {
+    if (!summaries.length) return undefined
+    const levels = summaries.map((summary) => summary.lufs).sort((left, right) => left - right)
+    const middle = Math.floor(levels.length / 2)
+    const lufs = levels.length % 2 ? levels[middle] : (levels[middle - 1] + levels[middle]) / 2
+    const gain = round4(TARGET_LUFS - lufs)
+    const peak = Math.max(...summaries.map((summary) => summary.peak))
+    return { gain, peak: round4(peak * (10 ** (gain / 20))) }
+}
+
+const isUsableSummary = (summary) => Number.isFinite(summary?.lufs) && summary.lufs > -70 && Number.isFinite(summary?.peak)
+
+export const analyzeSamples = async (measure) => {
+    const first = await measure({ start: 20, duration: ANALYSIS_DURATION_SECONDS })
+    const trackDuration = first?.duration
+    if (Number.isFinite(trackDuration) && trackDuration < 20 + ANALYSIS_DURATION_SECONDS) {
+        if (trackDuration <= 0) return undefined
+        const entire = await measure({ start: 0, duration: trackDuration })
+        return loudnessFromSummaries(isUsableSummary(entire) ? [entire] : [])
+    }
+
+    const summaries = []
+    if (isUsableSummary(first)) summaries.push(first)
+    let starts = [60, 120]
+    if (Number.isFinite(trackDuration) && trackDuration < 120 + ANALYSIS_DURATION_SECONDS) {
+        const span = Math.max(0, trackDuration - ANALYSIS_DURATION_SECONDS)
+        starts = [0.2, 0.8, 0.5].map((fraction) => Math.round(span * fraction))
+            .filter((start, index, values) => start >= 0 && start !== 20 && Math.abs(start - 20) >= ANALYSIS_DURATION_SECONDS * 2 && values.indexOf(start) === index)
+            .slice(0, 2)
+    }
+    for (const start of starts) {
+        const summary = await measure({ start, duration: ANALYSIS_DURATION_SECONDS })
+        if (isUsableSummary(summary)) summaries.push(summary)
+    }
+    if (!summaries.length) {
+        const fallback = await measure({ start: 0, duration: ANALYSIS_DURATION_SECONDS })
+        if (isUsableSummary(fallback)) summaries.push(fallback)
+    }
+    return loudnessFromSummaries(summaries)
+}
+
 export const extractAudioUrl = (requestUrl) => {
     const marker = 'url='
     const markerIndex = String(requestUrl).indexOf(marker)
@@ -212,10 +258,7 @@ const analyzeWithFfmpeg = (input, window, signal) => new Promise((resolve, rejec
     child.on('close', (code) => {
         if (code !== 0) reject(new Error(stderr.trim() || `ffmpeg exited with code ${code}`))
         else {
-            const summary = parseEbur128Summary(stderr)
-            if (!summary) return resolve(undefined)
-            const gain = round4(TARGET_LUFS - summary.lufs)
-            resolve({ gain, peak: summary.peak === undefined ? undefined : round4(summary.peak * (10 ** (gain / 20))) })
+            resolve({ ...parseEbur128Summary(stderr), duration: parseFfmpegDuration(stderr) })
         }
     })
     if (isUrl) return
@@ -231,17 +274,17 @@ const analyzeWithFfmpeg = (input, window, signal) => new Promise((resolve, rejec
 })
 
 export const analyzeBuffer = async (buffer, contentType = '') => {
-    const loudness = await analyzeWithFfmpeg(buffer, getAnalysisWindow())
+    const loudness = loudnessFromSummaries([await analyzeWithFfmpeg(buffer, getAnalysisWindow())].filter(isUsableSummary))
     return { loudness, decoder: 'ffmpeg', contentType }
 }
 
 export const analyzeResponse = async (response, contentType = '') => {
-    const loudness = await analyzeWithFfmpeg(response, getAnalysisWindow())
+    const loudness = loudnessFromSummaries([await analyzeWithFfmpeg(response, getAnalysisWindow())].filter(isUsableSummary))
     return { loudness, decoder: 'ffmpeg', contentType }
 }
 
 export const analyzeUrl = async (url, signal, contentType = '') => {
-    const loudness = await analyzeWithFfmpeg(url, getAnalysisWindow(), signal)
+    const loudness = await analyzeSamples((window) => analyzeWithFfmpeg(url, window, signal))
     return { loudness, decoder: 'ffmpeg', contentType }
 }
 

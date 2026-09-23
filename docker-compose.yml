@@ -11,9 +11,9 @@ services:
       PORT: "3100"
       MAX_DOWNLOAD_BYTES: "67108864"
       REQUEST_TIMEOUT_MS: "30000"
-      ANALYSIS_CONCURRENCY: "2"
-      ANALYSIS_QUEUE_LIMIT: "16"
-      ANALYSIS_QUEUE_TIMEOUT_MS: "2000"
+      ANALYSIS_CONCURRENCY: "10"
+      ANALYSIS_QUEUE_LIMIT: "32"
+      ANALYSIS_QUEUE_TIMEOUT_MS: "15000"
       CACHE_OPERATION_TIMEOUT_MS: "500"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]

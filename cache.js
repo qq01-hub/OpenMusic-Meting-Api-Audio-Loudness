@@ -1,7 +1,7 @@
 import { createClient } from 'redis'
 import { randomUUID } from 'node:crypto'
 
-const CACHE_PREFIX = 'meting:loudness:v3:'
+const CACHE_PREFIX = 'meting:loudness:v4:'
 const LOCK_PREFIX = `${CACHE_PREFIX}lock:`
 
 const withTimeout = (operation, timeoutMs) => {
