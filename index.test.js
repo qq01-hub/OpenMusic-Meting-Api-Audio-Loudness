@@ -1,12 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createApp, parseEbur128Summary } from './server.js'
-
-test('returns the compatible gain and peak shape from the standard loudness measurement', () => {
-    const summary = parseEbur128Summary('Integrated loudness:\n I: -14.2 LUFS\nTrue peak:\n Peak: -1.0 dBFS')
-    const gain = Number((-14 - summary.lufs).toFixed(4))
-    assert.deepEqual({ gain, peak: Number((summary.peak * (10 ** (gain / 20))).toFixed(4)) }, { gain: 0.2, peak: 0.9121 })
-})
+import { createApp } from './server.js'
 
 test('rejects an absent URL without downloading anything', async () => {
         const response = await createApp().request('/analyze')

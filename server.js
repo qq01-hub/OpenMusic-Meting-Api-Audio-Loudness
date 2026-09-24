@@ -6,7 +6,7 @@ import { createRedisCache } from './cache.js'
 const MAX_DOWNLOAD_BYTES = Number(process.env.MAX_DOWNLOAD_BYTES || 64 * 1024 * 1024)
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 30_000)
 const FFMPEG_BIN = process.env.FFMPEG_BIN || 'ffmpeg'
-const TARGET_LUFS = Number(process.env.TARGET_LUFS || -14)
+const TARGET_LUFS = Number(process.env.TARGET_LUFS || -18)
 const ANALYSIS_DURATION_SECONDS = Number(process.env.ANALYSIS_DURATION_SECONDS || 5)
 const ANALYSIS_CONCURRENCY = Math.max(1, Number(process.env.ANALYSIS_CONCURRENCY || 10))
 const ANALYSIS_QUEUE_LIMIT = Math.max(0, Number(process.env.ANALYSIS_QUEUE_LIMIT || 32))
@@ -128,7 +128,7 @@ const loudnessFromSummaries = (summaries) => {
     const lufs = levels.length % 2 ? levels[middle] : (levels[middle - 1] + levels[middle]) / 2
     const gain = round4(TARGET_LUFS - lufs)
     const peak = Math.max(...summaries.map((summary) => summary.peak))
-    return { gain, peak: round4(peak * (10 ** (gain / 20))) }
+    return { gain, peak: round4(peak) }
 }
 
 const isUsableSummary = (summary) => Number.isFinite(summary?.lufs) && summary.lufs > -70 && Number.isFinite(summary?.peak)

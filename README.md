@@ -75,7 +75,7 @@ http://localhost:3100/analyze?id=song-123&url=https%3A%2F%2Fexample.com%2Faudio.
 }
 ```
 
-> `url` 必须是歌曲音频直链，而不是 Meting-API 的接口地址；`gain` 为将歌曲调整到目标响度的增益修正值（默认目标 `-14 LUFS`），`peak` 为应用该修正后的 True Peak 线性值，均保留 4 位小数。URL 中如果包含 `&`，请先对完整 URL 进行编码。
+> `url` 必须是歌曲音频直链，而不是 Meting-API 的接口地址；`gain` 为将歌曲调整到目标响度的增益修正值（默认目标 `-18 LUFS`），`peak` 为**原曲未经增益的 True Peak 线性值**（即采样得到的最大 True Peak 的线性值，不乘以增益），保留 4 位小数。URL 中如果包含 `&`，请先对完整 URL 进行编码。
 
 ## ⚙️ 配置项
 
@@ -90,11 +90,13 @@ http://localhost:3100/analyze?id=song-123&url=https%3A%2F%2Fexample.com%2Faudio.
 | `ANALYSIS_QUEUE_LIMIT` | `32` | 等待分析的最大任务数；超出返回 HTTP 429 |
 | `ANALYSIS_QUEUE_TIMEOUT_MS` | `15000` | 排队最长等待时间；超出返回 HTTP 429 |
 | `CACHE_OPERATION_TIMEOUT_MS` | `500` | Redis 单次读写超时；超时自动降级到直分析 |
-| `TARGET_LUFS` | `-14` | 统一响度目标；`gain` 为达到该目标所需的修正值 |
+| `TARGET_LUFS` | `-18` | 统一响度目标；`gain` 为达到该目标所需的修正值 |
 
-直链分析取三个时间段的 LUFS 中位数计算 `gain`，以三段 True Peak 的最大值计算 `peak`。短歌会根据 FFmpeg 能读取到的时长调整取样位置；不足 25 秒时改为分析整首。若音源不提供时长，仍尝试固定位置，并忽略无有效音频的片段。多个片段需要多次音源跳转，可能增加分析耗时；结果仍是采样估计，而非整曲响度。缓冲区和音频流分析接口保留单段分析。
+直链分析取三个时间段的 LUFS 中位数计算 `gain`，以三段 True Peak 的最大值（未经增益）作为 `peak`。短歌会根据 FFmpeg 能读取到的时长调整取样位置；不足 25 秒时改为分析整首。若音源不提供时长，仍尝试固定位置，并忽略无有效音频的片段。多个片段需要多次音源跳转，可能增加分析耗时；结果仍是**采样估计**，而非整曲响度。缓冲区和音频流分析接口保留单段分析。
 
-响度缓存当前使用 `meting:loudness:v4:` 前缀，之前版本缓存不会被读取。
+> **关于与 QQ 音乐「音量适配」的关系**：逆向报告指出 QQ 音乐 PC 端使用 ReplayGain/R128 相关处理，计算中存在 `-18 dB` 参考常量。本服务受此启发，将默认目标设为 `-18 LUFS`，但不能据此认定两者标尺或增益算法等价。本实现使用三段采样估计，而非精确复刻；QQ 音乐 `method 0 / 6` 的参数绑定及限幅分支尚未动态验证。本服务返回 FFmpeg 测得的原曲 True Peak，不能认定它等同于 QQ 音乐元数据中的 ReplayGain peak。如需不同目标，可通过 `TARGET_LUFS` 调整。
+
+响度缓存当前使用 `meting:loudness:v5:` 前缀，之前版本缓存不会被读取。
 
 健康检查：`http://localhost:3100/healthz`
 

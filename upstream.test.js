@@ -18,7 +18,7 @@ test('samples separate parts of a long song and uses median loudness with the hi
     })
 
     assert.deepEqual(starts, [20, 60, 120])
-    assert.deepEqual(loudness, { gain: 1, peak: 0.8976 })
+    assert.deepEqual(loudness, { gain: -3, peak: 0.8 })
 })
 
 test('distributes later samples across a shorter song instead of seeking past its end', async () => {
@@ -29,7 +29,7 @@ test('distributes later samples across a shorter song instead of seeking past it
     })
 
     assert.deepEqual(starts, [20, 9, 36])
-    assert.deepEqual(loudness, { gain: 2, peak: 0.6295 })
+    assert.deepEqual(loudness, { gain: -2, peak: 0.5 })
 })
 
 test('falls back to a full short song when the first sample starts beyond its end', async () => {
@@ -40,7 +40,7 @@ test('falls back to a full short song when the first sample starts beyond its en
     })
 
     assert.deepEqual(windows, [{ start: 20, duration: 5 }, { start: 0, duration: 12 }])
-    assert.deepEqual(loudness, { gain: 0, peak: 0.5 })
+    assert.deepEqual(loudness, { gain: -4, peak: 0.5 })
 })
 
 test('ignores silent windows rather than applying an extreme gain', async () => {
@@ -50,7 +50,14 @@ test('ignores silent windows rather than applying an extreme gain', async () => 
         duration: 180,
     }))
 
-    assert.deepEqual(loudness, { gain: 0, peak: 0.5 })
+    assert.deepEqual(loudness, { gain: -4, peak: 0.5 })
+})
+
+test('returns the un-gained true peak linear value, not the gained one', async () => {
+    const loudness = await server.analyzeSamples(async () => ({ lufs: -28, peak: 0.4, duration: 180 }))
+
+    assert.equal(loudness.gain, 10)
+    assert.equal(loudness.peak, 0.4)
 })
 
 test('rejects work when the analysis queue is full', async () => {
