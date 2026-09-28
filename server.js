@@ -151,10 +151,8 @@ export const analyzeSamples = async (measure) => {
             .filter((start, index, values) => start >= 0 && start !== 20 && Math.abs(start - 20) >= ANALYSIS_DURATION_SECONDS * 2 && values.indexOf(start) === index)
             .slice(0, 2)
     }
-    for (const start of starts) {
-        const summary = await measure({ start, duration: ANALYSIS_DURATION_SECONDS })
-        if (isUsableSummary(summary)) summaries.push(summary)
-    }
+    const later = await Promise.all(starts.map((start) => measure({ start, duration: ANALYSIS_DURATION_SECONDS })))
+    summaries.push(...later.filter(isUsableSummary))
     if (!summaries.length) {
         const fallback = await measure({ start: 0, duration: ANALYSIS_DURATION_SECONDS })
         if (isUsableSummary(fallback)) summaries.push(fallback)

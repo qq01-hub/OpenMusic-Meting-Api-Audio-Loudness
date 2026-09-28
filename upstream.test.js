@@ -21,6 +21,21 @@ test('samples separate parts of a long song and uses median loudness with the hi
     assert.deepEqual(loudness, { gain: -3, peak: 0.8 })
 })
 
+test('measures independent later samples concurrently', async () => {
+    let active = 0
+    let maxActive = 0
+    await server.analyzeSamples(async ({ start }) => {
+        if (start === 20) return { lufs: -20, peak: 0.4, duration: 180 }
+        active += 1
+        maxActive = Math.max(maxActive, active)
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        active -= 1
+        return { lufs: -18, peak: 0.5 }
+    })
+
+    assert.equal(maxActive, 2)
+})
+
 test('distributes later samples across a shorter song instead of seeking past its end', async () => {
     const starts = []
     const loudness = await server.analyzeSamples(async (window) => {
