@@ -5,8 +5,8 @@ on:
   workflow_dispatch:
 
 env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ghcr.io/qq01-hub/openmusic-meting-api-audio-loudness
+  REGISTRY: ghcr.nju.edu.cn
+  IMAGE_NAME: ghcr.nju.edu.cn/qq01-hub/openmusic-meting-api-audio-loudness
 
 jobs:
   docker:
