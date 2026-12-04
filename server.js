@@ -1,5 +1,8 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { timingSafeEqual } from 'node:crypto'
+import { lookup as dnsLookup } from 'node:dns/promises'
+import net from 'node:net'
 import { Hono } from 'hono'
 import { createRedisCache } from './cache.js'
 
@@ -34,8 +37,9 @@ export const createFfmpegArgs = ({ source = 'pipe:0', start = 30, duration = ANA
     const inputArgs = source === 'pipe:0'
         ? ['-i', source, '-ss', String(start), '-t', String(duration)]
         : ['-ss', String(start), '-t', String(duration), '-i', source]
+    const protocolWhitelist = source === 'pipe:0' ? 'pipe,http,https,tcp,tls' : 'http,https,tcp,tls'
     return [
-        '-hide_banner', '-loglevel', 'info', '-threads', '1', '-rw_timeout', '8000000', '-timeout', '8000000', ...inputArgs,
+        '-hide_banner', '-loglevel', 'info', '-threads', '1', '-protocol_whitelist', protocolWhitelist, '-rw_timeout', '8000000', '-timeout', '8000000', ...inputArgs,
         '-vn', '-af', 'ebur128=framelog=quiet:peak=true', '-f', 'null', '-',
     ]
 }
@@ -161,11 +165,80 @@ export const analyzeSamples = async (measure) => {
 }
 
 export const extractAudioUrl = (requestUrl) => {
-    const marker = 'url='
-    const markerIndex = String(requestUrl).indexOf(marker)
-    if (markerIndex < 0) return ''
-    const rawValue = String(requestUrl).slice(markerIndex + marker.length).split('#')[0]
+    const raw = String(requestUrl || '')
+    try {
+        const parsed = new URL(raw, 'http://localhost')
+        const fromQuery = parsed.searchParams.get('url')
+        if (fromQuery) return fromQuery
+    } catch {
+        // fallback below
+    }
+    const match = /(?:^|[?&])url=([^#]+)/.exec(raw)
+    if (!match) return ''
+    const rawValue = match[1]
     try { return decodeURIComponent(rawValue) } catch { return rawValue }
+}
+
+const isBlockedIp = (ip) => {
+    const raw = String(ip || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+    if (!raw) return true
+    let addr = raw
+    if (raw.startsWith('::ffff:')) {
+        const tail = raw.slice(7)
+        if (/^\d+\.\d+\.\d+\.\d+$/.test(tail)) addr = tail
+        else {
+            const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail)
+            if (hexMatch) {
+                const hi = parseInt(hexMatch[1], 16)
+                const lo = parseInt(hexMatch[2], 16)
+                addr = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+            }
+        }
+    }
+    if (net.isIPv4(addr)) {
+        const [a, b] = addr.split('.').map(Number)
+        return a === 0 || a === 10 || a === 127
+            || (a === 172 && b >= 16 && b <= 31)
+            || (a === 192 && b === 168)
+            || (a === 169 && b === 254)
+            || (a === 100 && b >= 64 && b <= 127)
+            || a >= 224
+    }
+    if (net.isIPv6(addr)) {
+        if (addr === '::1' || addr === '::') return true
+        return /^(fc|fd|fe[89ab]|ff)/i.test(addr)
+    }
+    return true
+}
+
+const assertSafePublicAudioUrl = async (rawUrl, allowPrivateUrls = process.env.ALLOW_PRIVATE_URLS === 'true') => {
+    const parsed = new URL(rawUrl)
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+        throw Object.assign(new Error('only direct http and https audio URLs are supported'), { status: 400 })
+    }
+    if (allowPrivateUrls) return parsed
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    if (!host || host === 'localhost' || host.endsWith('.localhost') || host === 'metadata.google.internal' || host === 'metadata.goog') {
+        throw Object.assign(new Error('blocked private or metadata host'), { status: 403 })
+    }
+    if (net.isIP(host)) {
+        if (isBlockedIp(host)) throw Object.assign(new Error('blocked private IP'), { status: 403 })
+        return parsed
+    }
+    const records = await dnsLookup(host, { all: true })
+    if (!records.length || records.some((r) => isBlockedIp(r.address))) {
+        throw Object.assign(new Error('blocked private DNS target'), { status: 403 })
+    }
+    return parsed
+}
+
+const isAuthorizedToken = (authHeader, expectedToken) => {
+    if (!expectedToken) return true
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return false
+    const provided = authHeader.slice(7).trim()
+    const a = Buffer.from(provided, 'utf8')
+    const b = Buffer.from(expectedToken, 'utf8')
+    return a.length === b.length && timingSafeEqual(a, b)
 }
 
 export const describeRequestError = (error) => {
@@ -175,14 +248,14 @@ export const describeRequestError = (error) => {
 }
 
 export const fetchAudioResponse = async (target, options = {}) => {
-    let current = new URL(target)
+    let current = await assertSafePublicAudioUrl(target, options.allowPrivateUrls)
     let headers = options.headers || { 'User-Agent': process.env.UPSTREAM_USER_AGENT || 'meting-api-audio-loudness/1.0' }
     for (let redirect = 0; redirect <= 5; redirect += 1) {
         const response = await fetch(current, { ...options, headers, redirect: 'manual' })
         if (response.status < 300 || response.status >= 400) return response
         const location = response.headers.get('location')
         if (!location) return response
-        current = new URL(location, current)
+        current = await assertSafePublicAudioUrl(new URL(location, current).toString(), options.allowPrivateUrls)
         headers = { 'User-Agent': 'meting-api-audio-loudness/1.0', Connection: 'close' }
     }
     throw new Error('too many audio redirects')
@@ -220,6 +293,7 @@ export const pipeResponseToStdin = async (response, stdin, maxBytes = MAX_DOWNLO
         return
     }
     let size = 0
+    let finished = false
     let stopped = false
     let streamError
     const onError = (error) => {
@@ -231,13 +305,31 @@ export const pipeResponseToStdin = async (response, stdin, maxBytes = MAX_DOWNLO
         while (true) {
             if (stopped || streamError) break
             const { done, value } = await reader.read()
-            if (done) break
+            if (done) {
+                finished = true
+                break
+            }
             size += value.byteLength
             if (size > maxBytes) throw new Error(`audio exceeds ${maxBytes} bytes`)
-            if (!stdin.write(Buffer.from(value))) await once(stdin, 'drain')
+            if (!stdin.write(Buffer.from(value))) {
+                await new Promise((resolve) => {
+                    const cleanup = () => {
+                        stdin.removeListener?.('drain', onDone)
+                        stdin.removeListener?.('close', onDone)
+                        stdin.removeListener?.('error', onDone)
+                    }
+                    const onDone = () => {
+                        cleanup()
+                        resolve()
+                    }
+                    stdin.once?.('drain', onDone)
+                    stdin.once?.('close', onDone)
+                    stdin.once?.('error', onDone)
+                })
+            }
         }
     } finally {
-        if (stopped) await reader.cancel().catch(() => {})
+        if (!finished) await reader.cancel().catch(() => {})
         reader.releaseLock()
         stdin.removeListener?.('error', onError)
     }
@@ -246,16 +338,46 @@ export const pipeResponseToStdin = async (response, stdin, maxBytes = MAX_DOWNLO
     await endStdin(stdin)
 }
 
+const MAX_STDERR_CHARS = 64 * 1024
+
 const analyzeWithFfmpeg = (input, window, signal) => new Promise((resolve, reject) => {
     const isUrl = typeof input === 'string'
-    const child = spawn(FFMPEG_BIN, createFfmpegArgs({ ...window, ...(isUrl ? { source: input } : {}) }), { stdio: ['pipe', 'pipe', 'pipe'], signal })
+    const child = spawn(FFMPEG_BIN, createFfmpegArgs({ ...window, ...(isUrl ? { source: input } : {}) }), { stdio: ['pipe', 'pipe', 'pipe'] })
     let stderr = ''
-    child.stderr.on('data', (chunk) => { stderr += chunk.toString() })
+    let settled = false
+    let killTimer
+    const onAbort = () => {
+        try { child.kill('SIGTERM') } catch {}
+        killTimer = setTimeout(() => {
+            try { child.kill('SIGKILL') } catch {}
+        }, 2000)
+        killTimer.unref?.()
+    }
+    if (signal?.aborted) onAbort()
+    else signal?.addEventListener('abort', onAbort, { once: true })
+
+    child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString()
+        if (stderr.length > MAX_STDERR_CHARS) stderr = stderr.slice(-MAX_STDERR_CHARS)
+    })
     child.stdout.resume()
-    child.on('error', reject)
+    child.on('error', (err) => {
+        if (settled) return
+        settled = true
+        clearTimeout(killTimer)
+        signal?.removeEventListener('abort', onAbort)
+        reject(err)
+    })
     child.on('close', (code) => {
-        if (code !== 0) reject(new Error(stderr.trim() || `ffmpeg exited with code ${code}`))
-        else {
+        if (settled) return
+        settled = true
+        clearTimeout(killTimer)
+        signal?.removeEventListener('abort', onAbort)
+        if (signal?.aborted) {
+            reject(Object.assign(new Error('ffmpeg aborted'), { name: 'AbortError' }))
+        } else if (code !== 0) {
+            reject(Object.assign(new Error(`ffmpeg exited with code ${code}`), { status: 422 }))
+        } else {
             resolve({ ...parseEbur128Summary(stderr), duration: parseFfmpegDuration(stderr) })
         }
     })
@@ -266,8 +388,13 @@ const analyzeWithFfmpeg = (input, window, signal) => new Promise((resolve, rejec
     inputPromise.catch((error) => {
         if (isClosedStdinError(error)) return
         child.stdin.destroy(error)
-        child.kill()
-        reject(error)
+        try { child.kill('SIGTERM') } catch {}
+        if (!settled) {
+            settled = true
+            clearTimeout(killTimer)
+            signal?.removeEventListener('abort', onAbort)
+            reject(error)
+        }
     })
 })
 
@@ -286,16 +413,21 @@ export const analyzeUrl = async (url, signal, contentType = '') => {
     return { loudness, decoder: 'ffmpeg', contentType }
 }
 
-export const createApp = ({ cache = createRedisCache(), limiter = createAnalysisLimiter(), analyze = analyzeUrl, cacheTimeoutMs = CACHE_OPERATION_TIMEOUT_MS } = {}) => {
+export const createApp = ({ cache = createRedisCache(), limiter = createAnalysisLimiter(), analyze = analyzeUrl, cacheTimeoutMs = CACHE_OPERATION_TIMEOUT_MS, allowPrivateUrls = process.env.ALLOW_PRIVATE_URLS === 'true' || analyze !== analyzeUrl } = {}) => {
     const app = new Hono()
     const inFlight = new Map()
     app.get('/healthz', (c) => c.json({ ok: true }))
     app.get('/analyze', async (c) => {
+        const expectedToken = String(process.env.LOUDNESS_API_TOKEN || '').trim()
+        if (!isAuthorizedToken(c.req.header('Authorization'), expectedToken)) {
+            return c.json({ error: 'unauthorized' }, 401)
+        }
         const url = extractAudioUrl(c.req.url) || c.req.query('url')
         if (!url) return c.json({ error: 'url is required' }, 400)
         let parsed
-        try { parsed = new URL(url) } catch { return c.json({ error: 'url must be valid' }, 400) }
-        if (!['http:', 'https:'].includes(parsed.protocol)) return c.json({ error: 'only direct http and https audio URLs are supported' }, 400)
+        try { parsed = await assertSafePublicAudioUrl(url, allowPrivateUrls) } catch (err) {
+            return c.json({ error: err?.message || 'url must be valid' }, err?.status || 400)
+        }
         const songId = c.req.query('id') || c.req.query('songId')
         const key = songId ? String(songId).trim() : ''
         const requestKey = key || parsed.toString()

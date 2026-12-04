@@ -41,9 +41,33 @@ export const createLoudnessCache = (store, ttlSeconds = Number(process.env.CACHE
                 try { cached = await withTimeout(cache.get(songId), operationTimeoutMs) } catch { return task() }
                 if (cached?.loudness) return { ...cached, source: 'cache', cacheHit: true }
                 let acquired
-                try { acquired = await withTimeout(store.setNx(lockKey, token, ttlMs), operationTimeoutMs) } catch { return task() }
+                try { acquired = await withTimeout(store.setNx(lockKey, token, ttlMs), operationTimeoutMs) } catch {
+                    try {
+                        return await task()
+                    } finally {
+                        if (typeof store.releaseLock === 'function') {
+                            void withTimeout(store.releaseLock(lockKey, token), operationTimeoutMs).catch(() => {})
+                        }
+                    }
+                }
                 if (acquired) {
-                    try { return await task() } finally { try { await withTimeout(store.del?.(lockKey), operationTimeoutMs) } catch {} }
+                    try {
+                        return await task()
+                    } finally {
+                        try {
+                            if (typeof store.releaseLock === 'function') {
+                                await withTimeout(store.releaseLock(lockKey, token), operationTimeoutMs)
+                            } else if (typeof store.eval === 'function') {
+                                await withTimeout(store.eval(
+                                    "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
+                                    { keys: [lockKey], arguments: [token] },
+                                ), operationTimeoutMs)
+                            } else {
+                                const owner = store.get ? await withTimeout(store.get(lockKey), operationTimeoutMs) : token
+                                if (owner === token) await withTimeout(store.del?.(lockKey), operationTimeoutMs)
+                            }
+                        } catch {}
+                    }
                 }
                 await new Promise((resolve) => setTimeout(resolve, 100))
             }
@@ -53,7 +77,7 @@ export const createLoudnessCache = (store, ttlSeconds = Number(process.env.CACHE
     return cache
 }
 
-export const createRedisCache = (url = process.env.REDIS_URL || 'redis://127.0.0.1:6379', client = createClient({ url })) => {
+export const createRedisCache = (url = process.env.REDIS_URL || 'redis://127.0.0.1:6379', client = createClient({ url, disableOfflineQueue: true })) => {
     client.on?.('error', () => {})
     let connection
     const ensureConnected = async () => {
@@ -70,5 +94,12 @@ export const createRedisCache = (url = process.env.REDIS_URL || 'redis://127.0.0
         async setEx(key, ttl, value) { await ensureConnected(); return client.setEx(key, ttl, value) },
         async setNx(key, value, ttlMs) { await ensureConnected(); return client.set(key, value, { NX: true, PX: ttlMs }) },
         async del(key) { await ensureConnected(); return client.del(key) },
-    })
+        async releaseLock(key, token) {
+            await ensureConnected()
+            return client.eval(
+                "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
+                { keys: [key], arguments: [token] },
+            )
+        },
+    }, { ttlMs: 60_000 })
 }
